@@ -16,6 +16,7 @@ use style::values::computed::length_percentage::{
 use style::values::computed::{Length, LengthPercentage};
 use style::values::generics::Optional;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
+use thin_vec::ThinVec;
 use style::{
     Atom, computed_values::border_collapse::T as BorderCollapse,
     computed_values::table_layout::T as TableLayout, values::computed::BorderStyle,
@@ -29,6 +30,7 @@ use taffy::{
 use crate::BaseDocument;
 use crate::layout::LayoutPassState;
 
+use super::construct::create_anonymous_box;
 use super::damage::{CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC};
 use super::resolve_calc_value;
 
@@ -203,9 +205,25 @@ fn percent_plus_length(
     dim.into()
 }
 
+/// The anonymous cells a table's rows need (CSS 2.1 §17.2.1): each run of
+/// consecutive children of a row that are not cells -- in mail, a `<td>`
+/// that a responsive stylesheet made `display: block` -- is wrapped in one
+/// anonymous cell, where those children stack as blocks.
+#[derive(Default)]
+struct AnonymousCells {
+    /// The row whose children are being collected.
+    row: Option<NodeId>,
+    /// The anonymous cell still taking children: the last box collected in
+    /// this row was not a cell.
+    open: Option<NodeId>,
+}
+
+/// `anonymous_blocks` collects the anonymous cells made, for the table to
+/// deallocate when it is next constructed.
 pub(crate) fn build_table_context(
     doc: &mut BaseDocument,
     table_root_node_id: NodeId,
+    anonymous_blocks: &mut ThinVec<NodeId>,
 ) -> (TableContext, Vec<NodeId>) {
     let mut cells: Vec<TableCell> = Vec::new();
     let mut oof_children: Vec<(NodeId, taffy::Position)> = Vec::new();
@@ -260,6 +278,7 @@ pub(crate) fn build_table_context(
     let mut first_cell_border: Option<ServoArc<Border>> = None;
     // Percentage widths set on first-row cells: (column index, percentage, padding + border)
     let mut percent_columns: Vec<(u16, f32, f32)> = Vec::new();
+    let mut anonymous = AnonymousCells::default();
     let mut calc_values: Vec<LengthPercentage> = Vec::new();
     // Header row groups are laid out before other rows, and footer row groups after
     let row_group_order = |doc: &BaseDocument, child_id: NodeId| -> u8 {
@@ -291,6 +310,8 @@ pub(crate) fn build_table_context(
                 &mut column_sizes,
                 &mut first_cell_border,
                 &mut percent_columns,
+                &mut anonymous,
+                anonymous_blocks,
             );
         }
     }
@@ -529,6 +550,8 @@ fn collect_table_cells(
     columns: &mut Vec<TrackSizingFunction>,
     first_cell_border: &mut Option<ServoArc<Border>>,
     percent_columns: &mut Vec<(u16, f32, f32)>,
+    anonymous: &mut AnonymousCells,
+    anonymous_blocks: &mut ThinVec<NodeId>,
 ) {
     let node = &mut doc.nodes[node_id];
 
@@ -552,6 +575,55 @@ fn collect_table_cells(
     let position = node.primary_styles().unwrap().clone_position();
     if position.is_absolutely_positioned() {
         oof_children.push((node_id, stylo_taffy::convert::position(position)));
+        return;
+    }
+
+    // A child of a row that is not a cell goes in an anonymous cell, with
+    // its non-cell siblings on either side (CSS 2.1 §17.2.1). The release
+    // dropped it in the `Flow` arm below, contents and all, and responsive
+    // mail makes its cells `display: block` under a narrow `@media` query to
+    // stack its columns: every stacked column vanished. Captions and the
+    // other internal table boxes keep the arms below.
+    if let Some(row_id) = anonymous.row
+        && matches!(
+            display.outside(),
+            DisplayOutside::Block | DisplayOutside::Inline
+        )
+        && display.inside() != DisplayInside::Contents
+    {
+        let cell_id = match anonymous.open {
+            Some(cell_id) => cell_id,
+            None => {
+                let cell_id = create_anonymous_box(doc, row_id);
+                anonymous_blocks.push(cell_id);
+                anonymous.open = Some(cell_id);
+                let mut style =
+                    table_taffy_style(&doc.nodes[cell_id].primary_styles().unwrap(), wm);
+                // One column, auto-placed in this row like any cell.
+                let col = cursor.next_free();
+                if *row == 1 && (col as usize) >= columns.len() {
+                    columns.resize(col as usize, style_helpers::auto());
+                    columns.push(style_helpers::auto());
+                }
+                style.grid_column = taffy::Line {
+                    start: style_helpers::auto(),
+                    end: style_helpers::span(1),
+                };
+                style.grid_row = taffy::Line {
+                    start: style_helpers::line(*row as i16),
+                    end: style_helpers::span(1),
+                };
+                cells.push(TableCell {
+                    node_id: cell_id,
+                    row: row.saturating_sub(1),
+                    column: col,
+                    style,
+                });
+                cursor.place(1, 1);
+                cell_id
+            }
+        };
+        doc.nodes[cell_id].children.push(node_id);
         return;
     }
 
@@ -579,6 +651,8 @@ fn collect_table_cells(
                     columns,
                     first_cell_border,
                     percent_columns,
+                    anonymous,
+                    anonymous_blocks,
                 );
             }
             doc.nodes[node_id].children = children;
@@ -603,6 +677,8 @@ fn collect_table_cells(
                 height,
                 is_constrained: height.is_some(),
             });
+            let outer_row = anonymous.row.replace(node_id);
+            anonymous.open = None;
 
             let children = std::mem::take(&mut doc.nodes[node_id].children);
             for child_id in children.iter().copied() {
@@ -620,11 +696,16 @@ fn collect_table_cells(
                     columns,
                     first_cell_border,
                     percent_columns,
+                    anonymous,
+                    anonymous_blocks,
                 );
             }
             doc.nodes[node_id].children = children;
+            anonymous.row = outer_row;
+            anonymous.open = None;
         }
         DisplayInside::TableCell => {
+            anonymous.open = None;
             // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
             let stylo_style = &node.primary_styles().unwrap();
             let colspan: u16 = node
