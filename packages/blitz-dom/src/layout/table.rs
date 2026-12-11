@@ -16,7 +16,6 @@ use style::values::computed::length_percentage::{
 use style::values::computed::{Length, LengthPercentage};
 use style::values::generics::Optional;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
-use thin_vec::ThinVec;
 use style::{
     Atom, computed_values::border_collapse::T as BorderCollapse,
     computed_values::table_layout::T as TableLayout, values::computed::BorderStyle,
@@ -26,6 +25,7 @@ use taffy::{
     CalcHandle, DetailedGridInfo, LayoutPartialTree as _, ResolveOrZero, TrackSizingFunction,
     style_helpers,
 };
+use thin_vec::ThinVec;
 
 use crate::BaseDocument;
 use crate::layout::LayoutPassState;
