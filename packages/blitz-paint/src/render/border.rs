@@ -573,7 +573,10 @@ impl ElementCx<'_, '_> {
             let color = color.resolve_to_absolute(&current_color).as_srgb_color();
             (!style.none_or_hidden() && color != Color::TRANSPARENT).then_some(color)
         };
-        let top_color = edge(border_style.border_top_style, &border_style.border_top_color);
+        let top_color = edge(
+            border_style.border_top_style,
+            &border_style.border_top_color,
+        );
         let right_color = edge(
             border_style.border_right_style,
             &border_style.border_right_color,
@@ -616,10 +619,22 @@ impl ElementCx<'_, '_> {
             fill(top_color, left, top, right, top + border_width.height);
         }
         if outer_border_style.border_bottom_style != BorderStyle::Hidden {
-            fill(bottom_color, left, bottom - border_width.height, right, bottom);
+            fill(
+                bottom_color,
+                left,
+                bottom - border_width.height,
+                right,
+                bottom,
+            );
         }
         for (prev, next) in rows.iter().zip(rows.iter().skip(1)) {
-            fill(horizontal_gutter, left, prev.end as f64, right, next.start as f64);
+            fill(
+                horizontal_gutter,
+                left,
+                prev.end as f64,
+                right,
+                next.start as f64,
+            );
         }
 
         // Vertical borders, one segment per row
